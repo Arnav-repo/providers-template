@@ -8,7 +8,7 @@
 [![Runtime](https://img.shields.io/badge/runtime-React%20Native%20%2F%20Hermes-0ea5e9?style=flat-square)](#hermes-safe-execution-modes)
 [![Metadata](https://img.shields.io/badge/metadata-keyless%20Cinemeta-10b981?style=flat-square)](#configuration)
 [![TypeScript](https://img.shields.io/badge/built%20with-TypeScript%20%2B%20esbuild-3178c6?style=flat-square)](./tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.0.7-f59e0b?style=flat-square)](./manifest.json)
+[![Version](https://img.shields.io/badge/version-1.0.8-f59e0b?style=flat-square)](./manifest.json)
 
 [Quick Install](#install-in-vega-app) · [Features](#features) · [Configuration](#configuration) · [Bundled Plugins](#hermes-safe-execution-modes) · [Development](#development)
 
@@ -53,7 +53,7 @@ flowchart LR
 
 | Provider | ID (`value`) | Version | Settings UI | Status | Description |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Nuvio Bridge** | `nuvio-bridge` | `1.0.7` | Yes | Active | Universal Nuvio-to-Vega adapter with keyless metadata & Hermes-safe bundler |
+| **Nuvio Bridge** | `nuvio-bridge` | `1.0.8` | Yes | Active | Universal Nuvio-to-Vega adapter with keyless metadata & Hermes-safe bundler |
 
 ---
 
@@ -67,9 +67,15 @@ flowchart LR
   - Provides isolated per-plugin `fetch` (backed by `providerContext.axios`), `axios`, `cheerio` / `cheerio-without-node-native`, `CryptoJS` (host pass-through + pure-JS `Utf8` / `Latin1` / `Hex` / `Base64` codecs), and pure-JS `atob` / `btoa`.
   - Runs plugins in parallel (`Promise.allSettled`) with per-plugin timeouts, error isolation, and in-memory + `kvStore` manifest caching.
   - Uses parameterless inner closures so top-level `const CryptoJS = require(...)` / `const cheerio = require(...)` declarations inside plugins never collide with shim globals.
+- **Hybrid Multi-Source Manager (`settings.ts` + `lib/sources.ts`)**
+  - Paste any **Nuvio `manifest.json`**, **direct `.js` plugin URL**, or **Stremio HTTP addon URL** into the `➕ Add Source URL` box in Provider Settings — auto-detected on save with per-source `Delete` toggles.
+  - Runs cloud-scraped **Stremio HTTP addons** (single request each, typically `< 1–2s`) in parallel alongside **Nuvio JS plugins** (4-worker pool for Android OkHttp safety).
+- **Fast Start & Persistent Adaptive Ordering**
+  - Learns which Nuvio plugins return streams fastest and persists those stats to `providerContext.kvStore` across app restarts so fast plugins always run first.
+  - `3.5s` grace window after the first stream arrives (optional `LOAD_ALL_SERVERS` toggle in Settings), plus a 2-worker best-effort background warm-cache for extra servers on re-open.
 - **Stream Normalization**
-  - Maps Nuvio stream objects (`url`, `name`/`title`, `quality`, `headers`, `subtitles`) into Vega's `Stream[]` schema.
-  - Normalizes quality labels to Vega's enum (`360`, `480`, `720`, `1080`, `2160`), filters out non-playable links (`magnet:`, `.html`, etc.), deduplicates URLs, omits DRM streams when `isDownload` is `true`, and sorts `mp4` first for downloads / `m3u8` first for streaming.
+  - Maps Nuvio & Stremio stream objects (`url`, `name`/`title`, `quality`, `headers`, `behaviorHints.proxyHeaders`, `subtitles`) into Vega's `Stream[]` schema.
+  - Preserves disguised HLS `.m3u8` URLs, normalizes quality labels to Vega's enum (`360`, `480`, `720`, `1080`, `2160`), filters out non-playable links (`magnet:`, `.html`, etc.), deduplicates URLs, omits DRM streams when `isDownload` is `true`, and sorts `mp4` first for downloads / `m3u8` first for streaming.
 
 ---
 

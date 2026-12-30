@@ -793,6 +793,8 @@ export async function loadDynamicPlugins(
   signal?: AbortSignal,
   errors?: string[],
   stats?: FetchDiagnostics,
+  extraManifestUrls: string[] = [],
+  extraPluginUrls: string[] = [],
 ): Promise<LoadedNuvioPlugin[]> {
   if (!cfg.ALLOW_DYNAMIC_EXEC) return [];
 
@@ -804,10 +806,18 @@ export async function loadDynamicPlugins(
     source: "manifest" | "url";
   }> = [];
 
-  if (cfg.NUVIO_MANIFEST_URL && isValidHttpUrl(cfg.NUVIO_MANIFEST_URL)) {
+  const manifestUrls = Array.from(
+    new Set(
+      [cfg.NUVIO_MANIFEST_URL, ...extraManifestUrls]
+        .map((u) => String(u || "").trim())
+        .filter((u) => isValidHttpUrl(u)),
+    ),
+  );
+
+  for (const manifestUrl of manifestUrls) {
     try {
       const rawManifest = await fetchTextCached(
-        cfg.NUVIO_MANIFEST_URL,
+        manifestUrl,
         cfg.MANIFEST_CACHE_TTL_MS,
         providerContext,
         signal,
@@ -816,7 +826,7 @@ export async function loadDynamicPlugins(
       const manifestData = JSON.parse(rawManifest);
       const manifestEntries = extractPluginEntriesFromManifest(
         manifestData,
-        cfg.NUVIO_MANIFEST_URL,
+        manifestUrl,
       );
 
       for (const entry of manifestEntries) {
@@ -838,6 +848,7 @@ export async function loadDynamicPlugins(
         ) {
           continue;
         }
+        if (targets.some((t) => t.url === entry.url)) continue;
         targets.push({
           id: entry.id,
           name: entry.name,
@@ -848,16 +859,23 @@ export async function loadDynamicPlugins(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const fullMsg = `Manifest fetch failed (${cfg.NUVIO_MANIFEST_URL}): ${msg}`;
+      const fullMsg = `Manifest fetch failed (${manifestUrl}): ${msg}`;
       console.warn(`[nuvio-bridge] ${fullMsg}`);
       errors?.push(fullMsg);
     }
   }
 
-  for (const url of cfg.NUVIO_PLUGIN_URLS) {
-    if (!isValidHttpUrl(url)) continue;
+  const directUrls = Array.from(
+    new Set(
+      [...cfg.NUVIO_PLUGIN_URLS, ...extraPluginUrls]
+        .map((u) => String(u || "").trim())
+        .filter((u) => isValidHttpUrl(u)),
+    ),
+  );
+
+  for (const url of directUrls) {
     const filename = url.split("/").pop() || "";
-    const id = filename.replace(/\.js(\?.*)?$/i, "") || url;
+    const id = filename.replace(/\.(c?js|mjs)(\?.*)?$/i, "") || url;
     if (!isPluginAllowed(cfg.ENABLED_PLUGINS, [id, filename, url])) continue;
     if (targets.some((t) => t.url === url)) continue;
     targets.push({ id, name: id, filename, url, source: "url" });

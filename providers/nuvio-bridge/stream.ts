@@ -18,6 +18,7 @@ import {
   runWithConcurrency,
   withTimeout,
 } from "./lib/runtime";
+import { fetchStremioAddonStreams, syncSources } from "./lib/sources";
 
 interface PluginPerf {
   hits: number;
@@ -34,10 +35,53 @@ interface StreamCacheEntry {
 const STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_STREAM_CACHE_ENTRIES = 20;
 const FIRST_STREAM_GRACE_MS = 3500;
+const PERF_KV_KEY = "nuvio_plugin_perf_v1";
 
 const pluginPerf = new Map<string, PluginPerf>();
 const streamCache = new Map<string, StreamCacheEntry>();
 const inFlightSweeps = new Set<string>();
+let perfLoaded = false;
+
+async function loadPluginPerf(providerContext: ProviderContext): Promise<void> {
+  if (perfLoaded) return;
+  perfLoaded = true;
+  const kv = providerContext?.kvStore;
+  if (!kv || typeof kv.get !== "function") return;
+  try {
+    const raw = await kv.get<string | Record<string, PluginPerf>>(PERF_KV_KEY);
+    if (!raw) return;
+    const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (obj && typeof obj === "object") {
+      for (const k of Object.keys(obj)) {
+        const entry = obj[k];
+        if (
+          entry &&
+          typeof entry.hits === "number" &&
+          typeof entry.fails === "number" &&
+          typeof entry.avgMs === "number"
+        ) {
+          pluginPerf.set(k.toLowerCase(), entry);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt perf cache
+  }
+}
+
+function persistPluginPerf(providerContext: ProviderContext): void {
+  const kv = providerContext?.kvStore;
+  if (!kv || typeof kv.set !== "function") return;
+  try {
+    const obj: Record<string, PluginPerf> = {};
+    pluginPerf.forEach((v, k) => {
+      obj[k] = v;
+    });
+    kv.set(PERF_KV_KEY, JSON.stringify(obj)).catch(() => {});
+  } catch {
+    // ignore persist errors
+  }
+}
 
 function recordPluginPerf(pluginId: string, elapsedMs: number, streamCount: number, failed: boolean) {
   const key = pluginId.toLowerCase();
@@ -235,6 +279,17 @@ export const getStream = async function ({
     );
   }
 
+  // Load persisted plugin performance stats + saved multi-source items (Nuvio + Stremio)
+  await loadPluginPerf(providerContext);
+  const savedSources = await syncSources(providerContext);
+  const extraManifestUrls = savedSources
+    .filter((s) => s.kind === "nuvio-manifest")
+    .map((s) => s.url);
+  const extraPluginUrls = savedSources
+    .filter((s) => s.kind === "nuvio-plugin")
+    .map((s) => s.url);
+  const stremioAddons = savedSources.filter((s) => s.kind === "stremio-addon");
+
   // Gather bundled (Hermes-safe build-time) + dynamic (manifest/URL) plugins
   const fetchStats = createFetchDiagnostics();
   const loadErrors: string[] = [];
@@ -258,6 +313,8 @@ export const getStream = async function ({
     signal,
     loadErrors,
     fetchStats,
+    extraManifestUrls,
+    extraPluginUrls,
   );
   // Avoid duplicating a plugin already bundled under the same ID
   const seenIds = new Set(plugins.map((p) => p.id.toLowerCase()));
@@ -268,36 +325,73 @@ export const getStream = async function ({
     }
   }
 
-  if (plugins.length === 0) {
+  if (plugins.length === 0 && stremioAddons.length === 0) {
     if (loadErrors.length > 0) {
       throw new Error(
         `Nuvio Bridge failed to load plugins (${loadErrors.length} error(s)): ${loadErrors[0]}`,
       );
     }
     throw new Error(
-      "No Nuvio plugins configured. Open Settings and set NUVIO_MANIFEST_URL or NUVIO_PLUGIN_URLS.",
+      "No sources configured. Open Settings and add a Nuvio manifest URL, .js plugin, or Stremio addon URL.",
     );
   }
 
-  // Check warm-cache for previously completed sweep on this exact title/manifest
-  const cacheKey = `${cfg.NUVIO_MANIFEST_URL}|${cfg.ENABLED_PLUGINS.join(",")}|${mediaType}|${tmdbId}|${season ?? ""}|${episode ?? ""}|${isDownload ? "dl" : "play"}`;
+  // Check warm-cache for previously completed sweep on this exact title/sources
+  const sourceSig = savedSources.map((s) => `${s.kind}:${s.url}`).sort().join(",");
+  const cacheKey = `${cfg.NUVIO_MANIFEST_URL}|${sourceSig}|${cfg.ENABLED_PLUGINS.join(",")}|${mediaType}|${tmdbId}|${season ?? ""}|${episode ?? ""}|${isDownload ? "dl" : "play"}`;
   const cached = streamCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now() && cached.complete && cached.streams.length > 0) {
     return cached.streams;
   }
 
-  // Sort plugins so fast working plugins from this session run first automatically
+  // Sort plugins so fast working plugins (even across app restarts!) run first
   const orderedPlugins = sortPluginsByPerf(plugins);
 
-  // Run plugins through a bounded concurrency pool (4 workers) because each plugin
-  // can internally issue 3-6 parallel fetch() calls; keeping outer concurrency low
-  // prevents Android OkHttp congestion and lets multi-hop scrapers finish cleanly.
+  // Run plugins through a bounded concurrency pool (4 workers) while Stremio
+  // HTTP addons run in parallel in a single request each (cloud-scraped, < 1-2s).
   const startedAt = Date.now();
   const perPluginTimeout =
     orderedPlugins.length > 10 ? Math.min(cfg.PLUGIN_TIMEOUT_MS, 10000) : cfg.PLUGIN_TIMEOUT_MS;
   let rawCount = 0;
   let validCount = 0;
   let firstStreamAt: number | null = null;
+  const runErrors: string[] = [];
+  const allStreams: Stream[] =
+    cached && cached.expiresAt > Date.now() ? [...cached.streams] : [];
+
+  const stremioPromise = Promise.all(
+    stremioAddons.map(async (addon) => {
+      try {
+        const addonStreams = await withTimeout(
+          fetchStremioAddonStreams(
+            addon,
+            mediaType,
+            tmdbId,
+            imdbId,
+            season,
+            episode,
+            Math.min(cfg.PLUGIN_TIMEOUT_MS, 8000),
+            providerContext,
+            signal,
+            isDownload,
+          ),
+          Math.min(cfg.PLUGIN_TIMEOUT_MS, 8000),
+          addon.name,
+        );
+        rawCount += addonStreams.length;
+        if (addonStreams.length > 0) {
+          validCount += addonStreams.length;
+          if (firstStreamAt === null) firstStreamAt = Date.now();
+        }
+        return addonStreams;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        runErrors.push(`Stremio:${addon.name}: ${msg}`);
+        console.warn(`[nuvio-bridge] Stremio addon "${addon.name}" failed:`, msg);
+        return [] as Stream[];
+      }
+    }),
+  );
 
   const shouldStop = (): boolean => {
     if (cfg.LOAD_ALL_SERVERS) return false;
@@ -310,7 +404,7 @@ export const getStream = async function ({
     return false;
   };
 
-  const settled = await runWithConcurrency(
+  const nuvioPromise = runWithConcurrency(
     orderedPlugins,
     4,
     async (plugin) => {
@@ -340,8 +434,11 @@ export const getStream = async function ({
     shouldStop,
   );
 
-  const allStreams: Stream[] = cached && cached.expiresAt > Date.now() ? [...cached.streams] : [];
-  const runErrors: string[] = [];
+  const [stremioResults, settled] = await Promise.all([stremioPromise, nuvioPromise]);
+  for (const list of stremioResults) {
+    allStreams.push(...list);
+  }
+
   const remainingPlugins: LoadedNuvioPlugin[] = [];
   let executedCount = 0;
 
@@ -363,6 +460,9 @@ export const getStream = async function ({
     }
   });
 
+  // Persist learned fast-plugin ordering once per run (tiny single kvStore key)
+  persistPluginPerf(providerContext);
+
   const finalStreams = dedupeAndSortStreams(allStreams, isDownload);
   if (finalStreams.length === 0) {
     const targetDesc =
@@ -370,6 +470,7 @@ export const getStream = async function ({
     const parts = [
       `No playable streams (${targetDesc})`,
       `plugins=${executedCount}/${orderedPlugins.length}`,
+      `stremio=${stremioAddons.length}`,
       `loadErr=${loadErrors.length}`,
       `runErr=${runErrors.length}`,
       `raw=${rawCount}`,
@@ -411,6 +512,7 @@ export const getStream = async function ({
     })
       .then(() => {
         setStreamCache(cacheKey, [], true, isDownload);
+        persistPluginPerf(providerContext);
       })
       .catch(() => {})
       .then(() => {
